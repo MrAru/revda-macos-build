@@ -1,0 +1,214 @@
+diff --git a/src/streamfinder/bilibili.rs b/src/streamfinder/bilibili.rs
+index 2ac2e8a..7cff63c 100644
+--- a/src/streamfinder/bilibili.rs
++++ b/src/streamfinder/bilibili.rs
+@@ -38,6 +38,55 @@ pub async fn get_live_info(client: &reqwest::Client, rid: &str) -> anyhow::Resul
+     ))
+ }
+
++// Prefer a regular CDN without rewriting signed URLs. Keep the first
++// valid MCDN URL as a fallback when there is no regular CDN for a track.
++fn track_url(track: &serde_json::Value) -> Option<&str> {
++    let base = track.get("base_url").or_else(|| track.get("baseUrl"));
++    let backups = track.get("backup_url").or_else(|| track.get("backupUrl"));
++    let candidates = base.into_iter().chain(backups.and_then(|v| v.as_array()).into_iter().flatten());
++    let mut fallback = None;
++    for raw in candidates.filter_map(|v| v.as_str()).map(str::trim) {
++        let Ok(url) = Url::parse(raw) else { continue };
++        let Some(host) = url.host_str() else { continue };
++        if !matches!(url.scheme(), "https" | "http") || !url.username().is_empty() || url.password().is_some() {
++            continue;
++        }
++        let mcdn = host.split('.').any(|part| part == "mcdn")
++            || host.ends_with(".edge.mountaintoys.cn")
++            || url.query_pairs().any(|(k, v)| k == "os" && v == "mcdn");
++        if !mcdn {
++            return Some(raw);
++        }
++        fallback.get_or_insert(raw);
++    }
++    fallback
++}
++
++fn select_dash(data: &serde_json::Value, ret: &mut HashMap<&'static str, String>) -> Result<()> {
++    let dash = &data["dash"];
++    let tracks = |name: &str| dash[name].as_array().into_iter().flatten();
++    let video = tracks("video")
++        .filter_map(|track| {
++            let quality = track["id"].as_u64()?;
++            let avc = track["codecid"].as_u64() == Some(7);
++            Some(((quality, avc), track_url(track)?))
++        })
++        .max_by_key(|(rank, _)| *rank)
++        .ok_or_else(|| anyhow::anyhow!("Bilibili DASH: no usable video URL"))?;
++    let audio = tracks("audio")
++        .map(|a| (a, 0))
++        .chain(dash.pointer("/flac/audio").map(|a| (a, 100)))
++        .filter_map(|(track, bonus)| {
++            let rank = track["id"].as_u64()?.saturating_add(bonus);
++            Some((rank, track_url(track)?))
++        })
++        .max_by_key(|(rank, _)| *rank)
++        .ok_or_else(|| anyhow::anyhow!("Bilibili DASH: no usable audio URL"))?;
++    ret.insert("url_v", video.1.to_owned());
++    ret.insert("url_a", audio.1.to_owned());
++    Ok(())
++}
++
+ pub struct Bilibili {
+     ctx: Rc<DMLContext>,
+ }
+@@ -184,63 +233,6 @@ impl Bilibili {
+     }
+
+     pub async fn get_video(&self, page: usize) -> Result<HashMap<&'static str, String>> {
+-        let f1 = |j: &serde_json::Value, ret: &mut HashMap<_, _>| -> _ {
+-            let mut videos = HashMap::new();
+-            let mut audios = HashMap::new();
+-            for ele in j.pointer("/dash/video").and_then(|x| x.as_array()).ok_or_else(|| dmlerr!())? {
+-                let mut id = ele.pointer("/id").and_then(|x| x.as_u64()).ok_or_else(|| dmlerr!())? * 10;
+-                if ele.pointer("/codecid").and_then(|x| x.as_u64()).ok_or_else(|| dmlerr!())?.eq(&7) {
+-                    id += 1;
+-                }
+-                let mut ul = Vec::new();
+-                ul.push(ele.pointer("/base_url").and_then(|x| x.as_str()).ok_or_else(|| dmlerr!())?);
+-                ele.pointer("/backup_url")
+-                    .and_then(|x| x.as_array())
+-                    .ok_or_else(|| dmlerr!())?
+-                    .iter()
+-                    .for_each(|x| ul.push(x.as_str().unwrap()));
+-                videos.insert(
+-                    id,
+-                    ul.iter().find(|&&x| !x.contains("mcdn")).ok_or_else(|| dmlerr!())?.to_string(),
+-                );
+-            }
+-            for ele in j.pointer("/dash/audio").and_then(|x| x.as_array()).ok_or_else(|| dmlerr!())? {
+-                let mut ul = Vec::new();
+-                ul.push(ele.pointer("/base_url").and_then(|x| x.as_str()).ok_or_else(|| dmlerr!())?);
+-                ele.pointer("/backup_url")
+-                    .and_then(|x| x.as_array())
+-                    .ok_or_else(|| dmlerr!())?
+-                    .iter()
+-                    .for_each(|x| ul.push(x.as_str().unwrap()));
+-                audios.insert(
+-                    ele.pointer("/id").and_then(|x| x.as_u64()).ok_or_else(|| dmlerr!())?,
+-                    ul.iter().find(|&&x| !x.contains("mcdn")).ok_or_else(|| dmlerr!())?.to_string(),
+-                );
+-            }
+-            if let Some(ele) = j.pointer("/dash/flac/audio") {
+-                let mut ul = Vec::new();
+-                ul.push(ele.pointer("/base_url").and_then(|x| x.as_str()).ok_or_else(|| dmlerr!())?);
+-                ele.pointer("/backup_url")
+-                    .and_then(|x| x.as_array())
+-                    .ok_or_else(|| dmlerr!())?
+-                    .iter()
+-                    .for_each(|x| ul.push(x.as_str().unwrap()));
+-                audios.insert(
+-                    ele.pointer("/id").and_then(|x| x.as_u64()).ok_or_else(|| dmlerr!())? + 100,
+-                    ul.iter().find(|&&x| !x.contains("mcdn")).ok_or_else(|| dmlerr!())?.to_string(),
+-                );
+-            }
+-            ret.insert(
+-                "url_v",
+-                videos.iter().max_by_key(|x| x.0).unwrap().1.to_string(),
+-            );
+-            ret.insert(
+-                "url_a",
+-                audios.iter().max_by_key(|x| x.0).unwrap().1.to_string(),
+-            );
+-            anyhow::Ok(())
+-        };
+-
+         let cookies = self.ctx.cm.bcookie.clone();
+         let mut ret = HashMap::new();
+         ret.insert("url", "".to_string());
+@@ -266,7 +258,7 @@ impl Bilibili {
+             // println!("{:?}", &resp);
+             let j = j.pointer("/data/result/video_info").ok_or_else(|| dmlerr!())?;
+             // println!("{:?}", &j);
+-            f1(&j, &mut ret)?;
++            select_dash(j, &mut ret)?;
+         } else {
+             let u = self.ctx.cm.bvideo_info.borrow().base_url.clone();
+             let mut param1 = Vec::new();
+@@ -299,12 +291,78 @@ impl Bilibili {
+                 .await?
+                 .json::<serde_json::Value>()
+                 .await?;
+-            let j = j.pointer("/data").ok_or_else(|| dmlerr!())?;
++            if let Some(code) = j["code"].as_i64().filter(|&code| code != 0) {
++                anyhow::bail!("Bilibili playurl returned code {code}");
++            }
++            let j = j.get("data").filter(|data| data.is_object())
++                .ok_or_else(|| anyhow::anyhow!("Bilibili playurl response has no data object"))?;
+             ret.insert("title", title);
+             ret.insert("bili_bvid", bvid);
+             ret.insert("bili_cid", cid);
+-            f1(&j, &mut ret)?;
++            select_dash(j, &mut ret)?;
+         }
+         Ok(ret)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn signed_urls_are_preserved_and_backup_prefers_regular_cdn() {
++        let base = "https://a.mcdn.bilivideo.cn:8082/v?os=mcdn&sign=a%2Bb&x=1";
++        let backup = "https://upos.example.org/v?sign=mcdn%2F&tag=1&tag=2";
++        let t = json!({"base_url":base,"backup_url":["https://b.example.org/v?os=mcdn",backup]});
++        assert_eq!(track_url(&t), Some(backup));
++    }
++
++    #[test]
++    fn regular_base_precedes_backup() {
++        let t = json!({"baseUrl":"https://a.test/v","backupUrl":[null,42,"https://b.test/v"]});
++        assert_eq!(track_url(&t), Some("https://a.test/v"));
++        let t = json!({"backupUrl":[null,42,"https://b.test/v"]});
++        assert_eq!(track_url(&t), Some("https://b.test/v"));
++    }
++
++    #[test]
++    fn missing_or_invalid_candidates_do_not_abort_selection() {
++        let t = json!({"base_url":"https://a.test/v","backup_url":null});
++        assert_eq!(track_url(&t), Some("https://a.test/v"));
++        let t = json!({"base_url":"file:///tmp/a","backup_url":[{},"","https://b.test/v"]});
++        assert_eq!(track_url(&t), Some("https://b.test/v"));
++    }
++
++    #[test]
++    fn mcdn_only_audio_and_unusable_alternate_video_are_not_fatal() {
++        let data = json!({"dash":{
++            "video":[{"id":32,"codecid":12,"base_url":"https://a.test/v"},
++                     {"id":32,"codecid":7,"base_url":"https://b.test/v"},
++                     {"id":16,"codecid":7,"base_url":"https://v.edge.mountaintoys.cn/v?os=mcdn"},
++                     {"id":80,"backup_url":[]}],
++            "audio":[{"id":30280,"base_url":"https://a.mcdn.bilivideo.cn/a?os=mcdn",
++                      "backup_url":["https://b.edge.mountaintoys.cn/a?os=mcdn"]}],
++            "flac":{"audio":null}
++        }});
++        let mut out = HashMap::new();
++        select_dash(&data, &mut out).unwrap();
++        assert_eq!(out["url_v"], "https://b.test/v");
++        assert_eq!(out["url_a"], "https://a.mcdn.bilivideo.cn/a?os=mcdn");
++    }
++
++    #[test]
++    fn flac_preference_and_empty_dash() {
++        let mut out = HashMap::new();
++        let data = json!({"dash":{
++            "video":[{"id":80,"base_url":"https://a.test/v"}],
++            "audio":[{"id":30280,"base_url":"https://a.test/a"}],
++            "flac":{"audio":{"id":30251,"base_url":"https://a.test/flac"}}
++        }});
++        select_dash(&data, &mut out).unwrap();
++        assert_eq!(out["url_a"], "https://a.test/flac");
++        assert!(select_dash(&json!({"dash":{"video":[]}}), &mut out).is_err());
++        assert!(select_dash(&json!({"dash":{"video":[{"id":1,"base_url":"https://a.test/v"}]}}),
++            &mut out).is_err());
++    }
++}

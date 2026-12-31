@@ -52,6 +52,7 @@ jobs:
         run: |
           cd Revda
           git apply ../patches/macos_dmlive_path.patch
+          git -C dmlive apply ../../patches/bili_dash_cdn.patch
 
       - name: Install System Dependencies
         if: env.changed == 'true' || github.event_name == 'workflow_dispatch'
